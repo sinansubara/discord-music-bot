@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 import yt_dlp
 import asyncio
@@ -12,7 +13,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 # ─── FFmpeg & yt-dlp options ───────────────────────────────────────────────
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn -filter:a 'volume=0.5'",
+    "options": "-vn",
 }
 
 YTDL_OPTIONS = {
@@ -23,10 +24,12 @@ YTDL_OPTIONS = {
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "extract_flat": False,
-    "postprocessors": [{
-        "key": "FFmpegExtractAudio",
-        "preferredcodec": "opus",
-    }],
+    "postprocessors": [
+        {
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "opus",
+        }
+    ],
 }
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
@@ -42,6 +45,9 @@ synced = False
 queues: dict[int, deque] = {}
 now_playing: dict[int, dict] = {}
 loop_mode: dict[int, str] = {}  # "none" | "song" | "queue"
+auto_disconnect_tasks: dict[int, asyncio.Task] = {}
+last_text_channel: dict[int, int] = {}
+AUTO_DISCONNECT_SECONDS = 10 * 60
 
 
 def get_queue(guild_id: int) -> deque:
@@ -50,9 +56,81 @@ def get_queue(guild_id: int) -> deque:
     return queues[guild_id]
 
 
+def make_queue_item(
+    query: str, requester_id: int | None, requester_name: str | None
+) -> dict:
+    return {
+        "query": query,
+        "requester_id": requester_id,
+        "requester_name": requester_name or "Unknown",
+    }
+
+
+def requester_label(item: dict) -> str:
+    return item.get("requester_name") or "Unknown"
+
+
+def requester_mention(item: dict) -> str:
+    requester_id = item.get("requester_id")
+    if requester_id:
+        return f"<@{requester_id}>"
+    return requester_label(item)
+
+
+def format_progress_bar(elapsed: int, duration: int, length: int = 20) -> str:
+    if not duration:
+        return f"[{'-' * length}] {fmt_duration(elapsed)} / ?"
+    ratio = min(max(elapsed / duration, 0), 1)
+    filled = int(ratio * length)
+    bar = "#" * filled + "-" * (length - filled)
+    return f"[{bar}] {fmt_duration(elapsed)} / {fmt_duration(duration)}"
+
+
+def compute_elapsed(np: dict, now: float) -> int:
+    elapsed = np.get("elapsed", 0.0)
+    if np.get("paused_at") is None:
+        elapsed += now - np.get("started_at", now)
+    return max(0, int(elapsed))
+
+
+def cancel_auto_disconnect(guild_id: int) -> None:
+    task = auto_disconnect_tasks.pop(guild_id, None)
+    if task and not task.done():
+        task.cancel()
+
+
+def schedule_auto_disconnect(guild_id: int) -> None:
+    cancel_auto_disconnect(guild_id)
+    auto_disconnect_tasks[guild_id] = asyncio.create_task(
+        _auto_disconnect_after(guild_id)
+    )
+
+
+async def _auto_disconnect_after(guild_id: int) -> None:
+    try:
+        await asyncio.sleep(AUTO_DISCONNECT_SECONDS)
+        guild = bot.get_guild(guild_id)
+        if not guild:
+            return
+        vc = guild.voice_client
+        if not vc:
+            return
+        if vc.is_playing() or vc.is_paused() or get_queue(guild_id):
+            return
+        now_playing.pop(guild_id, None)
+        loop_mode.pop(guild_id, None)
+        await vc.disconnect()
+        channel_id = last_text_channel.get(guild_id)
+        channel = bot.get_channel(channel_id) if channel_id else None
+        if channel:
+            await channel.send("👋 Disconnected due to 10 minutes of inactivity.")
+    except asyncio.CancelledError:
+        return
+
+
 # ─── Audio source ───────────────────────────────────────────────────────────
 class YTDLSource(discord.PCMVolumeTransformer):
-    def __init__(self, source, *, data, volume=0.5):
+    def __init__(self, source, *, data, volume=1.0):
         super().__init__(source, volume)
         self.data = data
         self.title = data.get("title", "Unknown")
@@ -71,7 +149,9 @@ class YTDLSource(discord.PCMVolumeTransformer):
             # Playlist — return list of entries
             return data["entries"], True
         filename = data["url"] if stream else ytdl.prepare_filename(data)
-        return [cls(discord.FFmpegPCMAudio(filename, **FFMPEG_OPTIONS), data=data)], False
+        return [
+            cls(discord.FFmpegPCMAudio(filename, **FFMPEG_OPTIONS), data=data)
+        ], False
 
 
 def fmt_duration(seconds: int) -> str:
@@ -90,22 +170,48 @@ async def play_next(ctx: commands.Context):
 
     if mode == "song" and guild_id in now_playing:
         # Re-queue the current song at the front
-        q.appendleft(now_playing[guild_id]["query"])
+        current = now_playing[guild_id]
+        q.appendleft(
+            make_queue_item(
+                current["query"],
+                current.get("requester_id"),
+                current.get("requester_name"),
+            )
+        )
     elif mode == "queue" and guild_id in now_playing:
-        q.append(now_playing[guild_id]["query"])
+        current = now_playing[guild_id]
+        q.append(
+            make_queue_item(
+                current["query"],
+                current.get("requester_id"),
+                current.get("requester_name"),
+            )
+        )
 
     if not q:
         now_playing.pop(guild_id, None)
         await ctx.send("✅ Queue finished. Use `!play` to add more songs.")
+        schedule_auto_disconnect(guild_id)
         return
 
-    query = q.popleft()
-    await _play(ctx, query)
+    item = q.popleft()
+    await _play(
+        ctx,
+        item.get("query", ""),
+        requester_id=item.get("requester_id"),
+        requester_name=item.get("requester_name"),
+    )
 
 
-async def _play(ctx: commands.Context, query: str):
+async def _play(
+    ctx: commands.Context,
+    query: str,
+    requester_id: int | None = None,
+    requester_name: str | None = None,
+):
     guild_id = ctx.guild.id
     vc: discord.VoiceClient = ctx.voice_client
+    cancel_auto_disconnect(guild_id)
 
     await ctx.send(f"🔍 Searching: `{query}`...")
 
@@ -121,7 +227,9 @@ async def _play(ctx: commands.Context, query: str):
         first = entries[0]
         for entry in entries[1:]:
             url = entry.get("url") or entry.get("webpage_url", "")
-            get_queue(guild_id).appendleft(url)
+            get_queue(guild_id).appendleft(
+                make_queue_item(url, requester_id, requester_name)
+            )
 
         # Play the first entry directly
         try:
@@ -134,13 +242,20 @@ async def _play(ctx: commands.Context, query: str):
             await play_next(ctx)
             return
 
-        await ctx.send(
-            f"📋 Added **{len(entries)}** songs from playlist to queue."
-        )
+        await ctx.send(f"📋 Added **{len(entries)}** songs from playlist to queue.")
     else:
         source = entries[0]
 
-    now_playing[guild_id] = {"title": source.title, "query": query, "source": source}
+    now_playing[guild_id] = {
+        "title": source.title,
+        "query": query,
+        "source": source,
+        "requester_id": requester_id,
+        "requester_name": requester_name or "Unknown",
+        "started_at": asyncio.get_running_loop().time(),
+        "paused_at": None,
+        "elapsed": 0.0,
+    }
 
     embed = discord.Embed(
         title="🎵 Now Playing",
@@ -149,6 +264,16 @@ async def _play(ctx: commands.Context, query: str):
     )
     embed.add_field(name="Duration", value=fmt_duration(source.duration), inline=True)
     embed.add_field(name="Uploader", value=source.uploader, inline=True)
+    embed.add_field(
+        name="Requested by",
+        value=requester_mention(now_playing[guild_id]),
+        inline=True,
+    )
+    embed.add_field(
+        name="Progress",
+        value=format_progress_bar(0, source.duration),
+        inline=False,
+    )
     if source.thumbnail:
         embed.set_thumbnail(url=source.thumbnail)
     await ctx.send(embed=embed)
@@ -168,6 +293,8 @@ async def play(ctx: commands.Context, *, query: str):
     if not ctx.author.voice:
         return await ctx.send("❌ Join a voice channel first.")
 
+    cancel_auto_disconnect(ctx.guild.id)
+
     vc = ctx.voice_client
     if vc is None:
         vc = await ctx.author.voice.channel.connect()
@@ -175,10 +302,46 @@ async def play(ctx: commands.Context, *, query: str):
         await vc.move_to(ctx.author.voice.channel)
 
     if vc.is_playing() or vc.is_paused():
-        get_queue(ctx.guild.id).append(query)
+        get_queue(ctx.guild.id).append(
+            make_queue_item(query, ctx.author.id, ctx.author.display_name)
+        )
         await ctx.send(f"➕ Added to queue: `{query}`")
     else:
-        await _play(ctx, query)
+        await _play(
+            ctx,
+            query,
+            requester_id=ctx.author.id,
+            requester_name=ctx.author.display_name,
+        )
+
+
+@play.autocomplete("query")
+async def play_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    if not current or current.startswith("http://") or current.startswith("https://"):
+        return []
+    if len(current) < 2:
+        return []
+    try:
+        data = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: ytdl.extract_info(f"ytsearch5:{current}", download=False)
+        )
+    except Exception:
+        return []
+    entries = data.get("entries", [])
+    choices: list[app_commands.Choice[str]] = []
+    for entry in entries:
+        title = entry.get("title") or "Result"
+        url = entry.get("webpage_url") or entry.get("url") or ""
+        if url and len(url) > 100:
+            video_id = entry.get("id")
+            if video_id:
+                url = f"https://www.youtube.com/watch?v={video_id}"
+        if not url:
+            continue
+        choices.append(app_commands.Choice(name=title[:100], value=url[:100]))
+    return choices[:5]
 
 
 @bot.hybrid_command(name="pause")
@@ -186,6 +349,11 @@ async def pause(ctx: commands.Context):
     """Pause playback."""
     vc = ctx.voice_client
     if vc and vc.is_playing():
+        np = now_playing.get(ctx.guild.id)
+        if np and np.get("paused_at") is None:
+            now = asyncio.get_running_loop().time()
+            np["elapsed"] = np.get("elapsed", 0.0) + (now - np.get("started_at", now))
+            np["paused_at"] = now
         vc.pause()
         await ctx.send("⏸️ Paused.")
     else:
@@ -197,6 +365,10 @@ async def resume(ctx: commands.Context):
     """Resume playback."""
     vc = ctx.voice_client
     if vc and vc.is_paused():
+        np = now_playing.get(ctx.guild.id)
+        if np and np.get("paused_at") is not None:
+            np["started_at"] = asyncio.get_running_loop().time()
+            np["paused_at"] = None
         vc.resume()
         await ctx.send("▶️ Resumed.")
     else:
@@ -221,9 +393,11 @@ async def stop(ctx: commands.Context):
     queues.pop(guild_id, None)
     now_playing.pop(guild_id, None)
     loop_mode.pop(guild_id, None)
+    cancel_auto_disconnect(guild_id)
     vc = ctx.voice_client
     if vc:
         vc.stop()
+        schedule_auto_disconnect(guild_id)
     await ctx.send("⏹️ Stopped and queue cleared.")
 
 
@@ -246,7 +420,10 @@ async def queue(ctx: commands.Context):
         )
 
     if q:
-        lines = [f"`{i+1}.` {item}" for i, item in enumerate(list(q)[:15])]
+        lines = [
+            f"`{i + 1}.` {item.get('query', 'Unknown')} (by {requester_label(item)})"
+            for i, item in enumerate(list(q)[:15])
+        ]
         if len(q) > 15:
             lines.append(f"… and {len(q) - 15} more")
         embed.add_field(name="Up Next", value="\n".join(lines), inline=False)
@@ -263,6 +440,7 @@ async def nowplaying(ctx: commands.Context):
     if not np:
         return await ctx.send("Nothing is playing right now.")
     source = np["source"]
+    elapsed = compute_elapsed(np, asyncio.get_running_loop().time())
     embed = discord.Embed(
         title="🎵 Now Playing",
         description=f"[{source.title}]({source.url})",
@@ -270,6 +448,12 @@ async def nowplaying(ctx: commands.Context):
     )
     embed.add_field(name="Duration", value=fmt_duration(source.duration), inline=True)
     embed.add_field(name="Uploader", value=source.uploader, inline=True)
+    embed.add_field(name="Requested by", value=requester_mention(np), inline=True)
+    embed.add_field(
+        name="Progress",
+        value=format_progress_bar(elapsed, source.duration),
+        inline=False,
+    )
     if source.thumbnail:
         embed.set_thumbnail(url=source.thumbnail)
     await ctx.send(embed=embed)
@@ -302,6 +486,7 @@ async def loop(ctx: commands.Context, mode: str = "song"):
 async def shuffle(ctx: commands.Context):
     """Shuffle the queue."""
     import random
+
     guild_id = ctx.guild.id
     q = get_queue(guild_id)
     if not q:
@@ -328,7 +513,9 @@ async def remove(ctx: commands.Context, index: int):
     lst = list(q)
     removed = lst.pop(index - 1)
     queues[ctx.guild.id] = deque(lst)
-    await ctx.send(f"🗑️ Removed: `{removed}`")
+    await ctx.send(
+        f"🗑️ Removed: `{removed.get('query', 'Unknown')}` (by {requester_label(removed)})"
+    )
 
 
 @bot.hybrid_command(name="leave", aliases=["dc", "disconnect"])
@@ -338,6 +525,7 @@ async def leave(ctx: commands.Context):
     if vc:
         queues.pop(ctx.guild.id, None)
         now_playing.pop(ctx.guild.id, None)
+        cancel_auto_disconnect(ctx.guild.id)
         await vc.disconnect()
         await ctx.send("👋 Disconnected.")
     else:
@@ -381,9 +569,7 @@ async def on_ready():
         synced = True
     print(f"✅ Logged in as {bot.user} ({bot.user.id})")
     await bot.change_presence(
-        activity=discord.Activity(
-            type=discord.ActivityType.listening, name="!help"
-        )
+        activity=discord.Activity(type=discord.ActivityType.listening, name="!help")
     )
 
 
@@ -396,6 +582,12 @@ async def on_command_error(ctx: commands.Context, error):
     else:
         await ctx.send(f"❌ `{error}`")
         raise error
+
+
+@bot.before_invoke
+async def remember_channel(ctx: commands.Context) -> None:
+    if ctx.guild and ctx.channel:
+        last_text_channel[ctx.guild.id] = ctx.channel.id
 
 
 # ─── Run ────────────────────────────────────────────────────────────────────
