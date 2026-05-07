@@ -36,6 +36,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+synced = False
 
 # Per-guild state
 queues: dict[int, deque] = {}
@@ -161,7 +162,7 @@ async def _play(ctx: commands.Context, query: str):
 
 
 # ─── Commands ───────────────────────────────────────────────────────────────
-@bot.command(name="play", aliases=["p"])
+@bot.hybrid_command(name="play", aliases=["p"])
 async def play(ctx: commands.Context, *, query: str):
     """Play a YouTube song or playlist (URL or search term)."""
     if not ctx.author.voice:
@@ -180,7 +181,7 @@ async def play(ctx: commands.Context, *, query: str):
         await _play(ctx, query)
 
 
-@bot.command(name="pause")
+@bot.hybrid_command(name="pause")
 async def pause(ctx: commands.Context):
     """Pause playback."""
     vc = ctx.voice_client
@@ -191,7 +192,7 @@ async def pause(ctx: commands.Context):
         await ctx.send("Nothing is playing.")
 
 
-@bot.command(name="resume", aliases=["r"])
+@bot.hybrid_command(name="resume", aliases=["r"])
 async def resume(ctx: commands.Context):
     """Resume playback."""
     vc = ctx.voice_client
@@ -202,7 +203,7 @@ async def resume(ctx: commands.Context):
         await ctx.send("Nothing is paused.")
 
 
-@bot.command(name="skip", aliases=["s"])
+@bot.hybrid_command(name="skip", aliases=["s"])
 async def skip(ctx: commands.Context):
     """Skip the current song."""
     vc = ctx.voice_client
@@ -213,7 +214,7 @@ async def skip(ctx: commands.Context):
         await ctx.send("Nothing to skip.")
 
 
-@bot.command(name="stop")
+@bot.hybrid_command(name="stop")
 async def stop(ctx: commands.Context):
     """Stop playback and clear the queue."""
     guild_id = ctx.guild.id
@@ -226,7 +227,7 @@ async def stop(ctx: commands.Context):
     await ctx.send("⏹️ Stopped and queue cleared.")
 
 
-@bot.command(name="queue", aliases=["q"])
+@bot.hybrid_command(name="queue", aliases=["q"])
 async def queue(ctx: commands.Context):
     """Show the current queue."""
     guild_id = ctx.guild.id
@@ -255,7 +256,7 @@ async def queue(ctx: commands.Context):
     await ctx.send(embed=embed)
 
 
-@bot.command(name="nowplaying", aliases=["np"])
+@bot.hybrid_command(name="nowplaying", aliases=["np"])
 async def nowplaying(ctx: commands.Context):
     """Show the currently playing song."""
     np = now_playing.get(ctx.guild.id)
@@ -274,7 +275,7 @@ async def nowplaying(ctx: commands.Context):
     await ctx.send(embed=embed)
 
 
-@bot.command(name="volume", aliases=["vol"])
+@bot.hybrid_command(name="volume", aliases=["vol"])
 async def volume(ctx: commands.Context, vol: int):
     """Set the volume (0–100)."""
     vc = ctx.voice_client
@@ -286,7 +287,7 @@ async def volume(ctx: commands.Context, vol: int):
     await ctx.send(f"🔊 Volume set to **{vol}%**.")
 
 
-@bot.command(name="loop")
+@bot.hybrid_command(name="loop")
 async def loop(ctx: commands.Context, mode: str = "song"):
     """Loop: `song`, `queue`, or `off`."""
     mode = mode.lower()
@@ -297,7 +298,7 @@ async def loop(ctx: commands.Context, mode: str = "song"):
     await ctx.send(f"{icons[mode]} Loop set to **{mode}**.")
 
 
-@bot.command(name="shuffle")
+@bot.hybrid_command(name="shuffle")
 async def shuffle(ctx: commands.Context):
     """Shuffle the queue."""
     import random
@@ -311,14 +312,14 @@ async def shuffle(ctx: commands.Context):
     await ctx.send("🔀 Queue shuffled.")
 
 
-@bot.command(name="clear")
+@bot.hybrid_command(name="clear")
 async def clear(ctx: commands.Context):
     """Clear the queue without stopping the current song."""
     queues[ctx.guild.id] = deque()
     await ctx.send("🗑️ Queue cleared.")
 
 
-@bot.command(name="remove")
+@bot.hybrid_command(name="remove")
 async def remove(ctx: commands.Context, index: int):
     """Remove a song from the queue by its position."""
     q = get_queue(ctx.guild.id)
@@ -330,7 +331,7 @@ async def remove(ctx: commands.Context, index: int):
     await ctx.send(f"🗑️ Removed: `{removed}`")
 
 
-@bot.command(name="leave", aliases=["dc", "disconnect"])
+@bot.hybrid_command(name="leave", aliases=["dc", "disconnect"])
 async def leave(ctx: commands.Context):
     """Disconnect from voice channel."""
     vc = ctx.voice_client
@@ -343,7 +344,7 @@ async def leave(ctx: commands.Context):
         await ctx.send("I'm not in a voice channel.")
 
 
-@bot.command(name="help")
+@bot.hybrid_command(name="help")
 async def help_cmd(ctx: commands.Context):
     """Show all commands."""
     embed = discord.Embed(
@@ -374,6 +375,10 @@ async def help_cmd(ctx: commands.Context):
 # ─── Events ─────────────────────────────────────────────────────────────────
 @bot.event
 async def on_ready():
+    global synced
+    if not synced:
+        await bot.tree.sync()
+        synced = True
     print(f"✅ Logged in as {bot.user} ({bot.user.id})")
     await bot.change_presence(
         activity=discord.Activity(
